@@ -80,7 +80,9 @@ def ticket_tag(body, secret):
     if not isinstance(body, dict) or "tag" in body:
         raise ValueError("the sealed body carries no tag")
     _hex(secret, 32, "a ticket key secret")
-    text = json.dumps(body, separators=(",", ":"))
+    # Canonical form: the ten sealed fields with keys in ascending name order,
+    # compact separators only, so field writing order never moves the tag.
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"))
     return hmac.new(bytes.fromhex(secret), text.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
@@ -92,7 +94,9 @@ def parse_keyring(doc):
     if not isinstance(listed, (list, tuple)) or not 1 <= len(listed) <= 8:
         raise ValueError("a key ring holds one to eight keys")
     out = []
-    epochs = []
+    seen_epochs = set()
+    seen_names = set()
+    seen_secrets = set()
     for raw in listed:
         if not isinstance(raw, dict) or set(raw) != KEY_KEYS:
             raise ValueError("a key holds epoch, name, secret and accept_until")
@@ -104,7 +108,15 @@ def parse_keyring(doc):
         until = raw["accept_until"]
         if not isinstance(until, int) or isinstance(until, bool) or until < 1:
             raise ValueError("accept_until is a positive clock reading")
-        epochs.append(epoch)
+        if epoch in seen_epochs:
+            raise ValueError("key ring epochs are unique")
+        if name in seen_names:
+            raise ValueError("key ring key names are distinct")
+        if secret in seen_secrets:
+            raise ValueError("key ring secrets are distinct")
+        seen_epochs.add(epoch)
+        seen_names.add(name)
+        seen_secrets.add(secret)
         out.append({"epoch": epoch, "name": name, "secret": secret, "accept_until": until})
     return {"keys": out}
 
@@ -115,6 +127,8 @@ def parse_ticket(doc):
         raise ValueError("a ticket carries the eleven expected fields")
     version = doc["version"]
     epoch = doc["epoch"]
+    if not isinstance(version, int) or isinstance(version, bool) or version != 1:
+        raise ValueError("a ticket version only accepts one")
     if not isinstance(epoch, int) or isinstance(epoch, bool) or not 1 <= epoch <= 65535:
         raise ValueError("ticket epochs run from one to sixty five thousand five hundred and thirty five")
     for key in ("issued_at",):
@@ -146,7 +160,13 @@ def parse_ticket(doc):
 
 
 def open_ticket(ticket, keyring, now):
-    """Open one ticket against the key ring and report why it fails."""
+    """Open one ticket against the key ring and report why it fails.
+
+    The five refusals are evaluated in the statement order: the epoch must
+    exist in the ring, the ticket key name must match that ring entry, the
+    key must still be inside its acceptance window, the ticket must still be
+    inside its lifetime and the sealed tag must verify under the ring secret.
+    """
     checked = parse_ticket(ticket)
     ring = parse_keyring(keyring)
     if not isinstance(now, int) or isinstance(now, bool):
@@ -160,6 +180,13 @@ def open_ticket(ticket, keyring, now):
         return {"opened": False, "reason": "unknown epoch", "ticket": None}
     if key["name"] != checked["key_name"]:
         return {"opened": False, "reason": "key name mismatch", "ticket": None}
+    if now > key["accept_until"]:
+        return {"opened": False, "reason": "key retired", "ticket": None}
+    if now > checked["issued_at"] + checked["lifetime"]:
+        return {"opened": False, "reason": "ticket expired", "ticket": None}
+    expected = ticket_tag(_body(checked), key["secret"])
+    if not hmac.compare_digest(expected, checked["tag"]):
+        return {"opened": False, "reason": "tag mismatch", "ticket": None}
     return {"opened": True, "reason": "opened", "ticket": checked}
 
 
@@ -173,6 +200,7 @@ def check_reuse(cache, nonce, now):
     if nonce in cache:
         return {"reused": True, "cache": dict(cache)}
     updated = dict(cache)
+    updated[nonce] = now
     return {"reused": False, "cache": updated}
 
 
@@ -186,9 +214,12 @@ def check_policy(ticket, params, offered):
         return {"ok": False, "reason": "alpn mismatch"}
     if params["server_name"] != ticket["server_name"]:
         return {"ok": False, "reason": "server name mismatch"}
-    if not ticket["cipher"].startswith("TLS_"):
+    if params["cipher"] != ticket["cipher"]:
         return {"ok": False, "reason": "cipher mismatch"}
-    cap = params["early_data_max"]
+    # The effective early-data cap is the tighter of the server policy cap and
+    # the cap sealed in the ticket; using either one alone would let a rotated
+    # ticket amplify the allowance.
+    cap = min(params["early_data_max"], ticket["max_early_data"])
     if offered > cap:
         return {"ok": False, "reason": "early data over cap"}
     return {"ok": True, "reason": "policy satisfied"}
@@ -217,8 +248,10 @@ def advance_resume(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
-        raise ValueError("resumption stages advance one step at a time")
+    if target != current + 1:
+        # No skipping a stage and no walking the same stage (or backwards)
+        # twice; every transition advances exactly one step.
+        raise ValueError("resumption advances exactly one stage at a time")
     state = copy.deepcopy(session)
     if stage == "ticket":
         state["keyring"] = parse_keyring(state["spec"]["keyring"])
